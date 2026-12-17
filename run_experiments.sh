@@ -112,7 +112,8 @@ training_args=()
 for option in \
   EPOCHS:--epochs FOLDS:--k-folds SEEDS:--seeds EARLY_STOP:--early_stop \
   MP_LAYER:--mp-layer LEARNING_RATE:--lr WEIGHT_DECAY:--weight_decay \
-  HIDDEN:--hidden POOLING_RATIO:--pratio DROPOUT:--dropout BATCH_SIZE:--batch-size; do
+  HIDDEN:--hidden POOLING_RATIO:--pratio DROPOUT:--dropout BATCH_SIZE:--batch-size \
+  QM7B_ATOMIC_NUMBER_DIVISOR:--qm7b-atomic-number-divisor; do
   variable="${option%%:*}"
   flag="${option#*:}"
   if [[ -n "${!variable:-}" ]]; then

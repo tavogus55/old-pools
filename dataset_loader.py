@@ -1,3 +1,4 @@
+import math
 import os
 
 import pandas as pd
@@ -18,8 +19,10 @@ def scalar_edge_weight(data):
     return weights.float() if weights.dim() == 1 else None
 
 
-def prepare_qm7b_graph(data):
+def prepare_qm7b_graph(data, atomic_number_divisor=100.0):
     """Encode Coulomb diagonals as atomic numbers and retain all matrix entries."""
+    if not math.isfinite(atomic_number_divisor) or atomic_number_divisor <= 0:
+        raise ValueError("QM7b atomic-number divisor must be finite and positive")
     graph = data.clone()
     weights = scalar_edge_weight(graph)
     if weights is None or not torch.isfinite(weights).all():
@@ -30,7 +33,7 @@ def prepare_qm7b_graph(data):
     diagonal.index_add_(0, source[loops], weights[loops])
     if not (diagonal > 0).all():
         raise ValueError("QM7b requires a positive Coulomb diagonal for every atom")
-    graph.x = (2 * diagonal).pow(1 / 2.4).unsqueeze(-1) / 100
+    graph.x = (2 * diagonal).pow(1 / 2.4).unsqueeze(-1) / atomic_number_divisor
     graph.edge_attr = weights / (diagonal[source].sqrt() * diagonal[target].sqrt())
     graph.edge_weight = graph.edge_attr
     return graph

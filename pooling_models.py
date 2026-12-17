@@ -27,6 +27,7 @@ from torch_geometric.utils import (
     add_remaining_self_loops,
     add_self_loops,
     dense_to_sparse,
+    remove_self_loops,
     subgraph,
     softmax,
     to_dense_adj,
@@ -380,13 +381,75 @@ class GraclusPooling(nn.Module):
         )
 
 
+class CompatibleASAPooling(ASAPooling):
+    """Keep ASAP's attention and selection, with differentiable sparse coarsening."""
+
+    def forward(self, x, edge_index, edge_weight=None, batch=None):
+        num_nodes = x.size(0)
+        edge_index, edge_weight = add_remaining_self_loops(
+            edge_index, edge_weight, fill_value=1., num_nodes=num_nodes
+        )
+        if batch is None:
+            batch = edge_index.new_zeros(num_nodes)
+        if x.dim() == 1:
+            x = x.unsqueeze(-1)
+
+        embedding = x
+        if self.gnn_intra_cluster is not None:
+            embedding = self.gnn_intra_cluster(x, edge_index, edge_weight=edge_weight)
+        source, target = edge_index
+        neighbors = embedding[source]
+        query = self.lin(scatter(neighbors, target, dim=0, dim_size=num_nodes, reduce="max"))
+        logits = self.att(torch.cat([query[target], neighbors], dim=-1)).view(-1)
+        scores = softmax(F.leaky_relu(logits, self.negative_slope), target, num_nodes=num_nodes)
+        scores = F.dropout(scores, p=self.dropout, training=self.training)
+        clusters = scatter(x[source] * scores.unsqueeze(-1), target, dim=0,
+                           dim_size=num_nodes, reduce="sum")
+        fitness = self.gnn_score(clusters, edge_index).sigmoid().view(-1)
+        legacy_selection = not hasattr(self, "select")
+        if legacy_selection:
+            from torch_geometric.nn.pool.topk_pool import topk
+
+            perm = topk(fitness, self.ratio, batch)
+        else:
+            perm = self.select(fitness, batch).node_index
+
+        adjacency_values = scores.new_ones(source.numel()) if edge_weight is None else edge_weight
+        adjacency = torch.sparse_coo_tensor(
+            edge_index, adjacency_values, (num_nodes, num_nodes)
+        ).coalesce()
+        selected_column = target.new_full((num_nodes,), -1)
+        selected_column[perm] = torch.arange(perm.numel(), device=perm.device)
+        columns = selected_column[target]
+        keep = columns >= 0
+        assignment = torch.sparse_coo_tensor(
+            torch.stack([source[keep], columns[keep]]), scores[keep],
+            (num_nodes, perm.numel()),
+        ).coalesce()
+        pooled = torch.sparse.mm(
+            assignment.t().coalesce(), torch.sparse.mm(adjacency, assignment)
+        ).coalesce()
+        pooled_edge_index, pooled_weight = pooled.indices(), pooled.values()
+        if edge_weight is None and not legacy_selection:
+            pooled_weight = None
+        if not self.add_self_loops or legacy_selection:
+            pooled_edge_index, pooled_weight = remove_self_loops(pooled_edge_index, pooled_weight)
+        if self.add_self_loops:
+            pooled_edge_index, pooled_weight = add_remaining_self_loops(
+                pooled_edge_index, pooled_weight, num_nodes=perm.numel()
+            )
+        pooled_features = clusters[perm] * fitness[perm].unsqueeze(-1)
+        return pooled_features, pooled_edge_index, pooled_weight, batch[perm], perm
+
+
 class ASAPoolingAdapter(nn.Module):
     """Adapt PyG ASAPooling's five-value output to the sparse model interface."""
 
-    def __init__(self, input_dim: int, ratio: float, mp_layer: str):
+    def __init__(self, input_dim: int, ratio: float, mp_layer: str, *, dataset_name=None):
         super().__init__()
         message_passing = GCNConv if mp_layer == "gcn" else GraphConv
-        self.pool = ASAPooling(
+        pooling_class = CompatibleASAPooling if dataset_name == "QM7b" else ASAPooling
+        self.pool = pooling_class(
             input_dim,
             ratio=ratio,
             GNN=message_passing,
@@ -848,6 +911,8 @@ class SparsePooling(nn.Module):
         dropout: float = 0.5,
         mp_layer: str = "graphconv",
         output_dim=None,
+        *,
+        dataset_name=None,
     ):
         super().__init__()
 
@@ -877,6 +942,7 @@ class SparsePooling(nn.Module):
                 channels,
                 ratio,
                 mp_layer,
+                dataset_name=dataset_name,
             )
         elif model == "pan":
             pooling_layer = PANPoolingAdapter

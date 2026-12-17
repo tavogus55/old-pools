@@ -34,6 +34,8 @@ def settings_commands(settings, profile):
     strings = {"experiment_name", "conda_env", "conda_exe", "python_bin", "mp_layer"}
     integers = {"epochs", "folds", "early_stop", "hidden", "batch_size"}
     numbers = {"learning_rate", "weight_decay", "dropout", "pooling_ratio"}
+    if profile == "experiments":
+        numbers.add("qm7b_atomic_number_divisor")
     flags = {"use_cuda"}
     arrays = {"datasets", "models", "seeds"}
     if profile == "tuning":
@@ -61,7 +63,7 @@ def settings_commands(settings, profile):
                 valid = valid and value >= 2
         elif key in numbers:
             valid = type(value) in (int, float) and math.isfinite(value) and value >= 0
-            if key == "learning_rate":
+            if key in {"learning_rate", "qm7b_atomic_number_divisor"}:
                 valid = valid and value > 0
             if key in {"dropout", "pooling_ratio"}:
                 valid = valid and value <= 1

@@ -287,6 +287,11 @@ def _run_experiment(
     }
     if model_name == "diff":
         logger.info("DiffPool variant: degree-normalized pooled adjacency; pooled self-loops retained")
+    if model_name == "asapool":
+        logger.info(
+            "ASAPooling backend: %s",
+            "compatible COO (QM7b)" if dataset_name == "QM7b" else "stock PyG",
+        )
     if model_name == "asym":
         logger.info(
             "AsymCheegerCut: original MLP assignments; unused auxiliary "
@@ -298,8 +303,9 @@ def _run_experiment(
     original_graph_count = len(dataset)
     dataset = [data for data in dataset if data.num_nodes <= max_nodes]
     if dataset_name == "QM7b":
-        dataset = [prepare_qm7b_graph(data) for data in dataset]
-        logger.info("QM7b input: atomic numbers / 100 and dimensionless Coulomb weights")
+        divisor = args.qm7b_atomic_number_divisor
+        dataset = [prepare_qm7b_graph(data, divisor) for data in dataset]
+        logger.info("QM7b input: atomic numbers / %g and dimensionless Coulomb weights", divisor)
     input_dim = max(1, dataset[0].num_features)
     # Keep graph-level regression targets independent of node padding.
     if task_type == "regression":
@@ -456,6 +462,7 @@ def _run_experiment(
                 dropout=dropout,
                 mp_layer=mp_layer,
                 output_dim=target_dim if task_type == "regression" else None,
+                dataset_name=dataset_name,
             ).to(device)
 
         optimizer = torch.optim.Adam(
@@ -963,6 +970,12 @@ if __name__ == "__main__":
         default="info",
     )
     parser.add_argument("--log_path", default="local")
+    parser.add_argument(
+        "--qm7b-atomic-number-divisor",
+        type=float,
+        default=100.0,
+        help="Divide QM7b atomic-number features by this value (try 10 for TopK/GCN).",
+    )
     parser.add_argument("--exp_name", default="exp")
     parser.add_argument("--early_stop", type=int, default=50)
     parser.add_argument(
