@@ -290,7 +290,7 @@ def _run_experiment(
     if model_name == "asapool":
         logger.info(
             "ASAPooling backend: %s",
-            "compatible COO (QM7b)" if dataset_name == "QM7b" else "stock PyG",
+            "batched dense coarsening (QM7b)" if dataset_name == "QM7b" else "stock PyG",
         )
     if model_name == "asym":
         logger.info(
@@ -973,8 +973,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--qm7b-atomic-number-divisor",
         type=float,
-        default=100.0,
-        help="Divide QM7b atomic-number features by this value (try 10 for TopK/GCN).",
+        help="QM7b atomic-number divisor (default: 10 for TopK/GCN, 100 otherwise).",
     )
     parser.add_argument("--exp_name", default="exp")
     parser.add_argument("--early_stop", type=int, default=50)
@@ -986,6 +985,9 @@ if __name__ == "__main__":
     parser.add_argument("--cuda", action="store_true")
     parser.add_argument("--ddp", action="store_true")
     args = parser.parse_args()
+    if args.qm7b_atomic_number_divisor is None:
+        topk_gcn = args.dataset == "QM7b" and args.model == "topk" and args.mp_layer == "gcn"
+        args.qm7b_atomic_number_divisor = 10.0 if topk_gcn else 100.0
     args.seeds = [
         int(seed)
         for seed_group in args.seeds

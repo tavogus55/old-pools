@@ -382,7 +382,26 @@ class GraclusPooling(nn.Module):
 
 
 class CompatibleASAPooling(ASAPooling):
-    """Keep ASAP's attention and selection, with differentiable sparse coarsening."""
+    """Keep ASAP's attention and selection, with dense per-molecule coarsening."""
+
+    @staticmethod
+    def _coarsen(edge_index, edge_weight, scores, batch, perm):
+        weights = torch.ones_like(scores) if edge_weight is None else edge_weight
+        blocks = to_dense_adj(edge_index, batch, torch.stack((weights, scores), dim=-1))
+        adjacency, attention = blocks.unbind(dim=-1)
+        counts = torch.bincount(batch, minlength=blocks.size(0))
+        starts = counts.cumsum(0) - counts
+        selected_batch = batch[perm]
+        local_nodes, valid = to_dense_batch(perm - starts[selected_batch], selected_batch)
+        columns = local_nodes.unsqueeze(1).expand(-1, attention.size(1), -1)
+        assignment = attention.gather(2, columns) * valid.unsqueeze(1)
+        pooled = torch.bmm(assignment.transpose(1, 2), torch.bmm(adjacency, assignment))
+
+        retained = valid.sum(dim=1)
+        offsets = retained.cumsum(0) - retained
+        graph, row, col = pooled.nonzero(as_tuple=True)
+        edges = torch.stack((row, col)) + offsets[graph]
+        return edges, pooled[graph, row, col]
 
     def forward(self, x, edge_index, edge_weight=None, batch=None):
         num_nodes = x.size(0)
@@ -414,22 +433,9 @@ class CompatibleASAPooling(ASAPooling):
         else:
             perm = self.select(fitness, batch).node_index
 
-        adjacency_values = scores.new_ones(source.numel()) if edge_weight is None else edge_weight
-        adjacency = torch.sparse_coo_tensor(
-            edge_index, adjacency_values, (num_nodes, num_nodes)
-        ).coalesce()
-        selected_column = target.new_full((num_nodes,), -1)
-        selected_column[perm] = torch.arange(perm.numel(), device=perm.device)
-        columns = selected_column[target]
-        keep = columns >= 0
-        assignment = torch.sparse_coo_tensor(
-            torch.stack([source[keep], columns[keep]]), scores[keep],
-            (num_nodes, perm.numel()),
-        ).coalesce()
-        pooled = torch.sparse.mm(
-            assignment.t().coalesce(), torch.sparse.mm(adjacency, assignment)
-        ).coalesce()
-        pooled_edge_index, pooled_weight = pooled.indices(), pooled.values()
+        pooled_edge_index, pooled_weight = self._coarsen(
+            edge_index, edge_weight, scores, batch, perm
+        )
         if edge_weight is None and not legacy_selection:
             pooled_weight = None
         if not self.add_self_loops or legacy_selection:
