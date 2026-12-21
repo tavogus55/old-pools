@@ -865,7 +865,7 @@ if __name__ == "__main__":
             "sag",
             "topk",
             "ndrp",
-            "ndrp-v2",
+            "ndrp-v3",
             "ndp",
             "graclus",
             "asapool",

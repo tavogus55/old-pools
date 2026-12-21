@@ -9,7 +9,7 @@ from pathlib import Path
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 NODE_DROP_METHODS = (
     "topk", "sag", "asap", "cop", "pan", "cgi", "kmis", "gsa", "hgpsl", "ndp",
-    "graclus", "ndrp", "ndrp-v2",
+    "graclus", "ndrp", "ndrp-v3",
 )
 CLUSTERING_TAIL = ("gaus", "unif", "count1", "count2", "count4")
 METHOD_ORDER = NODE_DROP_METHODS + (
