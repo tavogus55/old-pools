@@ -17,6 +17,7 @@ from torch_geometric.nn import (
     SAGPooling,
     TopKPooling,
     global_max_pool,
+    global_add_pool,
     global_mean_pool,
     dense_diff_pool,
 )
@@ -923,11 +924,11 @@ class SparsePooling(nn.Module):
         super().__init__()
 
         if model not in {
-            "sag", "topk", "ndrp", "ndp", "graclus", "asapool", "pan", "cop",
+            "sag", "topk", "ndrp", "ndrp-v2", "ndp", "graclus", "asapool", "pan", "cop",
             "cgi", "kmis", "gsap", "hgpsl", "pars", "sep"
         }:
             raise ValueError(
-                "model must be one of 'sag', 'topk', 'ndrp', 'ndp', "
+                "model must be one of 'sag', 'topk', 'ndrp', 'ndrp-v2', 'ndp', "
                 "'graclus', 'asapool', 'pan', 'cop', 'cgi', 'kmis', 'gsap', 'hgpsl', 'pars', or 'sep'"
             )
 
@@ -939,7 +940,7 @@ class SparsePooling(nn.Module):
             pooling_layer = SAGPooling
         elif model == "topk":
             pooling_layer = TopKPooling
-        elif model == "ndrp":
+        elif model in {"ndrp", "ndrp-v2"}:
             pooling_layer = NDRPPooling
         elif model == "graclus":
             pooling_layer = GraclusPooling
@@ -983,8 +984,11 @@ class SparsePooling(nn.Module):
         self.model = model
         self.mp_layer = mp_layer
         self.dropout = nn.Dropout(dropout)
+        readout_dim = (4 if model == "ndrp-v2" else 2) * hidden
+        if model == "ndrp-v2":
+            self.readout_norm = nn.BatchNorm1d(readout_dim)
         self.classifier = nn.Linear(
-            2 * hidden, num_classes if output_dim is None else output_dim
+            readout_dim, num_classes if output_dim is None else output_dim
         )
         self.last_pool_time = 0.0
         self._pool_events = []
@@ -1032,6 +1036,9 @@ class SparsePooling(nn.Module):
 
         # ReLU
         x = x.relu()
+        if self.model == "ndrp-v2":
+            full_log_sum = global_add_pool(x, batch).log1p()
+            full_max = global_max_pool(x, batch)
 
         # Dropout
         x = self.dropout(x)
@@ -1072,8 +1079,19 @@ class SparsePooling(nn.Module):
         # Readout: element-wise max
         maximum = global_max_pool(x, batch)
 
-        # 64-dimensional graph representation: concatenate 32-d mean and 32-d max
         graph_representation = torch.cat([mean, maximum], dim=1)
+        if self.model == "ndrp-v2":
+            graph_representation = torch.cat(
+                [graph_representation, full_log_sum, full_max], dim=1
+            )
+            norm = self.readout_norm
+            if self.training and graph_representation.size(0) == 1:
+                graph_representation = F.batch_norm(
+                    graph_representation, norm.running_mean, norm.running_var,
+                    norm.weight, norm.bias, training=False, eps=norm.eps,
+                )
+            else:
+                graph_representation = norm(graph_representation)
 
         # Linear output layer
         return self.classifier(graph_representation)
