@@ -7,10 +7,14 @@ from pathlib import Path
 
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
-METHOD_ORDER = (
+NODE_DROP_METHODS = (
     "topk", "sag", "asap", "cop", "pan", "cgi", "kmis", "gsa", "hgpsl", "ndp",
-    "graclus", "asym", "diff", "mincut", "dmon", "hosc", "justb", "sep", "pars",
+    "graclus", "ndrp",
 )
+CLUSTERING_TAIL = ("gaus", "unif", "count1", "count2", "count4")
+METHOD_ORDER = NODE_DROP_METHODS + (
+    "asym", "diff", "mincut", "dmon", "hosc", "justb", "sep", "pars",
+) + CLUSTERING_TAIL
 METHOD_POSITIONS = {method: index for index, method in enumerate(METHOD_ORDER)}
 METHOD_ALIASES = {"asapool": "asap", "gsap": "gsa"}
 REGRESSION_DATASETS = {"qm7", "qm7b", "qm8", "bace", "esol", "freesolv", "lipo"}
@@ -99,7 +103,8 @@ def split_tasks(rows):
 def method_sort_key(method):
     name = method.casefold()
     canonical = METHOD_ALIASES.get(name, name)
-    return METHOD_POSITIONS.get(canonical, len(METHOD_ORDER)), name, method
+    position = METHOD_POSITIONS.get(canonical, len(METHOD_ORDER))
+    return canonical in CLUSTERING_TAIL, position, name, method
 
 
 def ranks(scores, descending=False):
@@ -146,7 +151,7 @@ def table_matrix(rows, metric):
     ]
     clustering_start = next(
         (index for index, method in enumerate(methods)
-         if METHOD_POSITIONS["asym"] <= method_sort_key(method)[0] < len(METHOD_ORDER)),
+         if len(NODE_DROP_METHODS) <= method_sort_key(method)[1] < len(METHOD_ORDER)),
         len(methods),
     )
     empty_cells = [""] * (len(datasets) + 1)
