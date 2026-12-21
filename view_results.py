@@ -7,6 +7,12 @@ from pathlib import Path
 
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
+METHOD_ORDER = (
+    "topk", "sag", "asap", "cop", "pan", "cgi", "kmis", "gsa", "hgpsl", "ndp",
+    "graclus", "asym", "diff", "mincut", "dmon", "hosc", "justb", "sep", "pars",
+)
+METHOD_POSITIONS = {method: index for index, method in enumerate(METHOD_ORDER)}
+METHOD_ALIASES = {"asapool": "asap", "gsap": "gsa"}
 REGRESSION_DATASETS = {"qm7", "qm7b", "qm8", "bace", "esol", "freesolv", "lipo"}
 CLASSIFICATION = {
     "accuracy": ("avg_test_acc_micro_f1", "Test accuracy / micro-F1 (%)", 100),
@@ -34,6 +40,7 @@ EFFICIENCY = {
 }
 METRICS = {**CLASSIFICATION, **REGRESSION, **EFFICIENCY}
 TASK_METRICS = {"Classification": CLASSIFICATION, "Regression": REGRESSION}
+HIGHER_IS_BETTER = {metric[0] for metric in CLASSIFICATION.values()} | {EFFICIENCY["throughput"][0]}
 
 
 def metric_value(row, metric):
@@ -89,20 +96,66 @@ def split_tasks(rows):
     return tasks
 
 
+def method_sort_key(method):
+    name = method.casefold()
+    canonical = METHOD_ALIASES.get(name, name)
+    return METHOD_POSITIONS.get(canonical, len(METHOD_ORDER)), name, method
+
+
+def ranks(scores, descending=False):
+    """Rank scores with ties sharing the same position (1, 1, 3)."""
+    result = {}
+    previous = None
+    for position, (method, score) in enumerate(
+        sorted(scores.items(), key=lambda item: item[1], reverse=descending), 1
+    ):
+        if score != previous:
+            rank = position
+            previous = score
+        result[method] = rank
+    return result
+
+
 def table_matrix(rows, metric):
     scale = metric[2]
     datasets = sorted({row["dataset"] for row in rows}, key=str.casefold)
-    methods = sorted({row["model"] for row in rows}, key=str.casefold)
+    methods = sorted({row["model"] for row in rows}, key=method_sort_key)
     values = {}
     for row in rows:
         key = (row["model"], row["dataset"])
         if key in values:
             raise ValueError(f"Multiple summaries for {key[0]} on {key[1]}; cannot choose one cell.")
-        value = metric_value(row, metric)
-        values[key] = "-" if value is None else f"{value * scale:.5g}"
-    return [["Pooling method", *datasets]] + [
-        [method, *(values.get((method, dataset), "-") for dataset in datasets)]
+        values[key] = metric_value(row, metric)
+
+    per_method = {method: [] for method in methods}
+    for dataset in datasets:
+        scores = {method: values[(method, dataset)] for method in methods
+                  if values.get((method, dataset)) is not None}
+        for method, rank in ranks(scores, descending=metric[0] in HIGHER_IS_BETTER).items():
+            per_method[method].append(rank)
+    overall = ranks({method: sum(positions) / len(positions)
+                     for method, positions in per_method.items() if positions})
+
+    def format_value(value):
+        return "-" if value is None else f"{value * scale:.5g}"
+
+    method_rows = [
+        [method, *(format_value(values.get((method, dataset))) for dataset in datasets),
+         str(overall.get(method, "-"))]
         for method in methods
+    ]
+    clustering_start = next(
+        (index for index, method in enumerate(methods)
+         if METHOD_POSITIONS["asym"] <= method_sort_key(method)[0] < len(METHOD_ORDER)),
+        len(methods),
+    )
+    empty_cells = [""] * (len(datasets) + 1)
+    return [
+        ["Pooling method", *datasets, "Rank"],
+        ["Node drop pooling methods", *empty_cells],
+        *method_rows[:clustering_start],
+        ["Node clustering methods", *empty_cells],
+        *method_rows[clustering_start:],
     ]
 
 
@@ -176,6 +229,7 @@ def open_gui(experiments, initial_experiment, initial_metric, initial_task=None)
 
     tables = ttk.Frame(content)
     tables.pack(fill="both", expand=True, pady=(12, 6))
+    ttk.Label(content, text="Rank: 1 is best, based on average rank across available datasets.").pack(anchor="w")
     ttk.Label(content, text="- = no result recorded for this method, dataset, and metric").pack(anchor="w")
     text_font = font.nametofont("TkDefaultFont")
     tasks = {}
