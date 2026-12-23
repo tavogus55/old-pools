@@ -1120,6 +1120,26 @@ class SparsePooling(nn.Module):
 sparse_pooling = SparsePooling
 
 
+class SignedGCNConv(GCNConv):
+    """Normalize by absolute weighted degree while preserving message signs."""
+
+    def __init__(self, in_channels, out_channels):
+        super().__init__(
+            in_channels, out_channels, normalize=False, add_self_loops=False
+        )
+
+    def forward(self, x, edge_index, edge_weight):
+        edge_index, edge_weight = add_remaining_self_loops(
+            edge_index, edge_weight, fill_value=1.0, num_nodes=x.size(0)
+        )
+        src, dst = edge_index
+        degree = scatter_add(edge_weight.abs(), dst, dim=0, dim_size=x.size(0))
+        inv_sqrt = degree.rsqrt()
+        inv_sqrt = inv_sqrt.masked_fill(inv_sqrt.isinf(), 0.0)
+        normalized_weight = inv_sqrt[src] * edge_weight * inv_sqrt[dst]
+        return super().forward(x, edge_index, normalized_weight)
+
+
 class CountSketchPooling(nn.Module):
     """Three-GCN classifier using sparse CountSketch pooling stages."""
 
@@ -1142,8 +1162,9 @@ class CountSketchPooling(nn.Module):
         self.pratio = pratio
         self.mp_layer = mp_layer
         self.conv1 = make_message_passing_layer(mp_layer, input_dim, hidden)
-        self.conv2 = make_message_passing_layer(mp_layer, hidden, hidden)
-        self.conv3 = make_message_passing_layer(mp_layer, hidden, hidden)
+        pooled_conv = SignedGCNConv if mp_layer == "gcn" else GraphConv
+        self.conv2 = pooled_conv(hidden, hidden)
+        self.conv3 = pooled_conv(hidden, hidden)
         self.dropout = nn.Dropout(dropout)
         self.classifier = nn.Linear(
             2 * hidden, num_classes if output_dim is None else output_dim
