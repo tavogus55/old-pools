@@ -52,6 +52,8 @@ def make_message_passing_layer(mp_layer, input_dim, output_dim, dense=False):
 
 def batched_random_topk(batch, ratio):
     """Select a uniformly random, rounded-ratio subset from each graph."""
+    # Original: p = max(1, int(round(pr * n))). Compute one p per graph
+    # on device to avoid a Python loop. Float32 can round differently near ties.
     num_nodes = scatter_add(
         batch.new_ones(batch.size(0)),
         batch,
@@ -59,9 +61,12 @@ def batched_random_topk(batch, ratio):
     )
     keep = (ratio * num_nodes.to(torch.float)).round().to(torch.long).clamp_min_(1)
 
-    # Ranking i.i.d. random scores is uniform sampling without replacement.
+    # Difference: rank random scores once for the batch instead of calling
+    # randperm per graph. The same seed need not select the same nodes.
     scores = torch.rand(batch.size(0), device=batch.device)
     _, perm = torch.sort(scores, descending=True)
+    # This existing sort is not stable: grouping can reorder equal graph IDs,
+    # so the selected nodes need not be the highest-scoring ones.
     sorted_batch, batch_order = torch.sort(batch[perm])
     perm = perm[batch_order]
 
@@ -75,14 +80,136 @@ def batched_random_topk(batch, ratio):
     return perm[selected]
 
 
+def node_drop_pool(X, edge_index, pr, batch=None, edge_attr=None):
+    """Node dropping graph pooling.
+
+    Uniformly sample nodes without replacement and return their induced
+    subgraph. Unlike the original dense A, edge_index and optional edge_attr
+    represent a sparse graph or mini-batch. Also return graph IDs, selected
+    node indices and unit scores for the shared sparse pooling interface.
+    """
+    # Number of nodes in the original graph.
+    # Difference: n spans the batch for sparse relabeling. The helper below
+    # computes the original rounded subset size separately for each graph.
+    n = X.size(0)
+    if batch is None:
+        batch = X.new_zeros(n, dtype=torch.long)
+
+    # Uniformly sample a subset S of p distinct node indices from {0, ..., n - 1}.
+    # torch.randperm(n) generates a random permutation of all node indices;
+    # taking the first p entries gives sampling without replacement.
+    # device=X.device keeps S on the same device as X, avoiding CPU-GPU transfer.
+    # Difference: use batched random ranks on batch.device instead of
+    # S = torch.randperm(n, device=X.device)[:p] for each graph.
+    S = batched_random_topk(batch, pr)
+
+    # X[S] selects the rows of X indexed by S, i.e., X_{S, :}.
+    pooled_x = X[S]
+
+    # A[S[:, None], S] selects the principal submatrix A_{S, S}.
+    # Here S[:, None] has shape (p, 1), while S has shape (p,).
+    # PyTorch broadcasts them to all index pairs (S_i, S_j), producing
+    # a dense pooled adjacency matrix of shape (p, p).
+    # Difference: filter edges and relabel endpoints in S order to obtain
+    # the same induced adjacency without allocating a dense matrix.
+    edge_index, edge_attr = subgraph(
+        S, edge_index, edge_attr=edge_attr, relabel_nodes=True, num_nodes=n
+    )
+    return pooled_x, edge_index, edge_attr, batch[S], S, X.new_ones(S.numel())
+
+
+def _projection_layout(mask, pr, dtype):
+    """Compute the original rounded p per graph; pad only for batched products."""
+    counts = mask.sum(dim=1)
+    sizes = (counts.double() * pr).round().long().clamp_min(1)
+    width = int(sizes.max().item())
+    pooled_mask = torch.arange(width, device=mask.device) < sizes[:, None]
+    return sizes.to(dtype)[:, None, None], pooled_mask
+
+
+def gaussian_pool(X: torch.Tensor, A: torch.Tensor, pr: float, mask=None):
+    """Gaussian node clustering graph pooling for dense, padded batches.
+
+    X is [batch, n, d] and A is [batch, n, n]. Here n includes padding.
+    Returns S @ X and S @ A @ S.T, plus the pooled mask when mask is supplied.
+    """
+    batch_size, n, _ = X.shape
+
+    # Sample St = S.T directly. Entries are i.i.d. N(0, 1/p).
+    if mask is None:
+        p = max(1, int(round(pr * n)))
+        St = X.new_empty(batch_size, n, p).normal_(0.0, p ** -0.5)
+    else:
+        # Difference: scale standard normal draws by each graph's own p.
+        # Zero padded nodes and clusters so neither enters the products.
+        p, pooled_mask = _projection_layout(mask, pr, X.dtype)
+        St = X.new_empty(batch_size, n, pooled_mask.size(1)).normal_()
+        St.mul_(p.rsqrt())
+        St.masked_fill_(~mask[:, :, None], 0)
+        St.masked_fill_(~pooled_mask[:, None, :], 0)
+
+    # Difference: transpose only the node and cluster axes to keep graphs separate.
+    S = St.transpose(1, 2)
+
+    # Compute A @ S.T first:
+    # dense A:  O(n^2 p)
+    # sparse A: O(nnz(A) p), if A is a PyTorch sparse tensor.
+    # Difference: the runner supplies dense batches, so use bmm for all
+    # graphs at once instead of the original mm / sparse.mm branches.
+    ASt = torch.bmm(A, St)
+
+    # X' = S X, and A' = S A S.T.
+    result = torch.bmm(S, X), torch.bmm(S, ASt)
+    return result if mask is None else (*result, pooled_mask)
+
+
+def uniform_pool(X: torch.Tensor, A: torch.Tensor, pr: float, mask=None):
+    """Uniform node clustering graph pooling for dense, padded batches.
+
+    X is [batch, n, d] and A is [batch, n, n]. Here n includes padding.
+    Returns S @ X and S @ A @ S.T, plus the pooled mask when mask is supplied.
+    """
+    batch_size, n, _ = X.shape
+
+    # Sample St = S.T directly to avoid explicitly materializing S first.
+    # Since S_ij ~ Unif[-sqrt(3/p), sqrt(3/p)], St has shape [n, p] per graph.
+    if mask is None:
+        p = max(1, int(round(pr * n)))
+        bound = (3.0 / p) ** 0.5
+        St = X.new_empty(batch_size, n, p).uniform_(-bound, bound)
+    else:
+        # Difference: scale unit uniform draws by each graph's own bound.
+        # Zero padded nodes and clusters so neither enters the products.
+        p, pooled_mask = _projection_layout(mask, pr, X.dtype)
+        bound = (3.0 / p).sqrt()
+        St = X.new_empty(batch_size, n, pooled_mask.size(1)).uniform_(-1, 1)
+        St.mul_(bound)
+        St.masked_fill_(~mask[:, :, None], 0)
+        St.masked_fill_(~pooled_mask[:, None, :], 0)
+
+    # Difference: transpose only the node and cluster axes to keep graphs separate.
+    S = St.transpose(1, 2)
+
+    # Compute A @ S.T first:
+    # dense A:  O(n^2 p)
+    # sparse A: O(nnz(A) p), if A is a PyTorch sparse tensor.
+    # Difference: the runner supplies dense batches, so use bmm for all
+    # graphs at once instead of the original mm / sparse.mm branches.
+    ASt = torch.bmm(A, St)
+
+    # X' = S X, and A' = S A S.T.
+    result = torch.bmm(S, X), torch.bmm(S, ASt)
+    return result if mask is None else (*result, pooled_mask)
+
+
 def sample_countsketch_rows(p_node, q):
-    """Sample distinct local CountSketch buckets without an N-by-P tensor."""
+    """Sample distinct local buckets without creating an N-by-P tensor."""
     q_node = p_node.clamp(max=q)
     n = p_node.numel()
     rows = torch.zeros((n, q), dtype=torch.long, device=p_node.device)
     valid = torch.arange(q, device=p_node.device)[None, :] < q_node[:, None]
 
-    # Vectorized Floyd sampling; q is only 1, 2, or 4 in this experiment.
+    # Vectorized Floyd sampling; the loop has only q=1, 2, or 4 iterations.
     for k in range(q):
         upper = p_node - q_node + k
         candidate = (torch.rand(n, device=p_node.device) * (upper + 1)).long()
@@ -94,16 +221,25 @@ def sample_countsketch_rows(p_node, q):
     return rows, valid, q_node
 
 
-
-
 def countsketch_pool(
     x, edge_index, pr, q, batch=None, edge_weight=None
 ):
-    """Sparse CountSketch pooling for a PyG graph or mini-batch.
+    """Implicit CountSketch pooling for a PyG graph or mini-batch.
 
-    This implements the same mathematical operations as the original dense
-    version, X_pool = S X and A_pool = S A S.T, but never materializes S.
-    Only the non-zero assignment locations are sampled and stored.
+    Args:
+        x: Node features of shape [N, d].
+        edge_index: Sparse COO edge indices of shape [2, E].
+        pr: Per-graph pooling ratio; p_g = max(1, floor(pr * n_g)).
+        q: Requested nonzeros per assignment column, normally 1, 2, or 4.
+        batch: Node-to-graph vector [N]. None means a single graph.
+        edge_weight: Optional scalar weights [E]; defaults to one.
+
+    Returns:
+        X_pool, edge_index_pool, edge_weight_pool, batch_pool.
+
+    If p_g < q, that graph uses q_g = p_g. Exact bucket sampling costs
+    O(N*q^2), feature pooling O(N*q*d), and edge pooling O(E*q^2), plus
+    sparse COO coalescing. No dense assignment matrix is materialized.
     """
     if x.dim() != 2 or edge_index.dim() != 2 or edge_index.size(0) != 2:
         raise ValueError("x must be [N,d] and edge_index must be [2,E]")
@@ -129,9 +265,9 @@ def countsketch_pool(
     # Sample graph-local buckets and offset them into the batched cluster space.
     p_node = num_clusters_per_graph[batch]
     if q == 1:
-        # Count1 has exactly one non-zero assignment per node. This is the
-        # same CountSketch operation as the generic path, but avoids building
-        # q-shaped validity/sign tensors and the q-by-q edge-event view.
+        # Difference: the original uses Floyd sampling for every q. With
+        # q=1 the only draw is always valid and the sign scale is one, so
+        # sample directly without validity masks or a second tensor axis.
         rows = (torch.rand(n, device=x.device) * p_node).long() + pool_ptr[batch]
         signs = x.new_empty(n).random_(2).mul_(2).sub_(1)
         pooled_x = x.new_zeros((total_clusters, feature_dim))
@@ -144,9 +280,10 @@ def countsketch_pool(
         signs = x.new_empty((n, q)).random_(2).mul_(2).sub_(1)
         signs *= valid / q_node.to(x.dtype).sqrt()[:, None]
 
-        # Original operation: X_pool = S X, using only non-zero assignments.
-        # Flattening q assignments turns q small Python index_add calls into
-        # one indexed accumulation without changing the result.
+        # X_pool = S X, using only the nonzeros of S.
+        # Difference: replace the original loop of q index_add calls with
+        # one index_add_ to reduce dispatch overhead. The changed addition
+        # order can cause small floating-point differences.
         keep = valid.reshape(-1)
         pooled_x = x.new_zeros((total_clusters, feature_dim))
         expanded_x = x[:, None, :].expand(-1, q, -1).reshape(-1, feature_dim)
@@ -162,9 +299,10 @@ def countsketch_pool(
     if edge_weight.dim() != 1 or edge_weight.numel() != src.numel():
         raise ValueError("edge_weight must be a scalar vector of length E")
 
-    # Original operation: A_pool = S A S.T. Each edge produces at most q^2
-    # pooled-edge events, which are combined by sparse COO coalescing.
+    # A_pool = S A S.T.
+    # Every stored edge contributes at most q^2 pooled-edge events.
     if q == 1:
+        # Difference: one pair per edge needs no q-by-q mask or expansion.
         out_src = rows[src]
         out_dst = rows[dst]
         out_weight = edge_weight * signs[src] * signs[dst]
@@ -182,8 +320,10 @@ def countsketch_pool(
         torch.stack((out_src, out_dst)),
         out_weight,
         (total_clusters, total_clusters),
+        # Difference: specify the feature device rather than infer it from COO inputs.
         device=x.device,
     ).coalesce()
+    # Removing exact cancellations preserves the matrix and avoids zero edges.
     nonzero = pooled_adjacency.values() != 0
     pooled_edge_index = pooled_adjacency.indices()[:, nonzero]
     pooled_edge_weight = pooled_adjacency.values()[nonzero]
@@ -235,22 +375,7 @@ class NDRPPooling(nn.Module):
         self.ratio = ratio
 
     def forward(self, x, edge_index, edge_attr=None, batch=None):
-        if batch is None:
-            batch = x.new_zeros(x.size(0), dtype=torch.long)
-
-        original_num_nodes = x.size(0)
-        perm = batched_random_topk(batch, self.ratio)
-        x = x[perm]
-        batch = batch[perm]
-        edge_index, edge_attr = subgraph(
-            perm,
-            edge_index,
-            edge_attr=edge_attr,
-            relabel_nodes=True,
-            num_nodes=original_num_nodes,
-        )
-
-        return x, edge_index, edge_attr, batch, perm, x.new_ones(x.size(0))
+        return node_drop_pool(x, edge_index, self.ratio, batch=batch, edge_attr=edge_attr)
 
 
 class NDRPV3Pooling(nn.Module):
@@ -1433,6 +1558,10 @@ class DensePoolingStage(nn.Module):
         self.dmon = StableDMoNPooling([hidden, hidden], num_clusters) if model == "dmon" else None
 
     def forward(self, x, adj, mask):
+        if self.model in {"gaus", "unif"} and mask is not None:
+            x, adj, pooled_mask = random_dense_pool(x, adj, self.pratio, self.model, mask)
+            return x, adj, pooled_mask, x.new_zeros(())
+
         if self.model in {"gaus", "unif", "count1", "count2", "count4"}:
             x, adj = random_dense_pool(
                 x,
@@ -1495,29 +1624,16 @@ class DensePoolingStage(nn.Module):
         return x, adj, pooled_mask, auxiliary_loss
 
 
-def random_dense_pool(x, adj, pratio, model):
+def random_dense_pool(x, adj, pratio, model, mask=None):
     """Apply a batched Gaussian, Uniform, or CountSketch pooling operator."""
-    batch_size, num_nodes, _ = x.size()
-    num_clusters = max(1, int(round(pratio * num_nodes)))
-
     if model == "gaus":
-        # St = S.T with entries sampled from N(0, 1 / p).
-        st = x.new_empty(batch_size, num_nodes, num_clusters).normal_(
-            0.0, num_clusters ** -0.5
-        )
-    elif model == "unif":
-        # St = S.T with entries sampled uniformly from [-sqrt(3/p), sqrt(3/p)].
-        bound = (3.0 / num_clusters) ** 0.5
-        st = x.new_empty(batch_size, num_nodes, num_clusters).uniform_(
-            -bound, bound
-        )
-    else:
-        q = {"count1": 1, "count2": 2, "count4": 4}[model]
-        return countsketch_dense_pool(x, adj, num_clusters, q)
+        return gaussian_pool(x, adj, pratio, mask)
+    if model == "unif":
+        return uniform_pool(x, adj, pratio, mask)
 
-    s = st.transpose(1, 2)
-    ast = torch.bmm(adj, st)
-    return torch.bmm(s, x), torch.bmm(s, ast)
+    num_clusters = max(1, int(round(pratio * x.size(1))))
+    q = {"count1": 1, "count2": 2, "count4": 4}[model]
+    return countsketch_dense_pool(x, adj, num_clusters, q)
 
 
 def countsketch_dense_pool(x, adj, num_clusters, q):
