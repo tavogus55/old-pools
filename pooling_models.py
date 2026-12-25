@@ -37,6 +37,9 @@ from torch_scatter import scatter, scatter_add, scatter_max, scatter_min
 from torch_sparse import SparseTensor, coalesce, transpose
 
 from pooling_adapters import AsymCheegerCutAdapter, ParsPooling, SEPPooling
+from pooling_v2.countsketch_pool_v2 import countsketch_pool as countsketch_pool_v2
+from pooling_v2.gaussian_pool_v2 import gaussian_pool as gaussian_pool_v2
+from pooling_v2.uniform_pool_v2 import uniform_pool as uniform_pool_v2
 
 
 def make_message_passing_layer(mp_layer, input_dim, output_dim, dense=False):
@@ -200,6 +203,13 @@ def uniform_pool(X: torch.Tensor, A: torch.Tensor, pr: float, mask=None):
     # X' = S X, and A' = S A S.T.
     result = torch.bmm(S, X), torch.bmm(S, ASt)
     return result if mask is None else (*result, pooled_mask)
+
+
+PROJECTION_POOLS = {
+    "gaus": gaussian_pool, "unif": uniform_pool,
+    "gaus-v2": gaussian_pool_v2, "unif-v2": uniform_pool_v2,
+}
+COUNT_MODELS = {f"count{q}{suffix}": q for suffix in ("", "-v2") for q in (1, 2, 4)}
 
 
 def sample_countsketch_rows(p_node, q):
@@ -1254,15 +1264,39 @@ class SignedGCNConv(GCNConv):
         )
 
     def forward(self, x, edge_index, edge_weight):
-        edge_index, edge_weight = add_remaining_self_loops(
+        edge_index, edge_weight = add_self_loops(
             edge_index, edge_weight, fill_value=1.0, num_nodes=x.size(0)
         )
         src, dst = edge_index
         degree = scatter_add(edge_weight.abs(), dst, dim=0, dim_size=x.size(0))
         inv_sqrt = degree.rsqrt()
-        inv_sqrt = inv_sqrt.masked_fill(inv_sqrt.isinf(), 0.0)
         normalized_weight = inv_sqrt[src] * edge_weight * inv_sqrt[dst]
         return super().forward(x, edge_index, normalized_weight)
+
+
+class SignedDenseGCNConv(DenseGCNConv):
+    """Dense signed GCN for adj[source, destination], with a separate unit loop."""
+
+    def forward(self, x, adj, mask=None, add_loop=True):
+        if x.dim() == 2:
+            x = x.unsqueeze(0)
+        if adj.dim() == 2:
+            adj = adj.unsqueeze(0)
+        if mask is not None:
+            valid = mask.reshape(-1, x.size(1), 1).bool()
+            adj = adj.masked_fill(~valid | ~valid.transpose(1, 2), 0)
+
+        degree = adj.abs().sum(dim=1)
+        loop = (2.0 if self.improved else 1.0) if add_loop else 0.0
+        degree = degree + loop
+        scale = degree.masked_fill(degree == 0, 1).rsqrt().unsqueeze(-1)
+        features = self.lin(x) * scale
+        out = (adj.transpose(1, 2) @ features + loop * features) * scale
+        if self.bias is not None:
+            out = out + self.bias
+        if mask is not None:
+            out = out.masked_fill(~valid, 0)
+        return out
 
 
 class CountSketchPooling(nn.Module):
@@ -1278,12 +1312,14 @@ class CountSketchPooling(nn.Module):
         dropout: float = 0.2,
         mp_layer: str = "graphconv",
         output_dim=None,
+        v2: bool = False,
     ):
         super().__init__()
         if q not in {1, 2, 4}:
             raise ValueError("CountSketch q must be 1, 2, or 4")
 
         self.q = q
+        self.pool = countsketch_pool_v2 if v2 else countsketch_pool
         self.pratio = pratio
         self.mp_layer = mp_layer
         self.conv1 = make_message_passing_layer(mp_layer, input_dim, hidden)
@@ -1303,7 +1339,7 @@ class CountSketchPooling(nn.Module):
             start_event = torch.cuda.Event(enable_timing=True)
             end_event = torch.cuda.Event(enable_timing=True)
             start_event.record()
-            result = countsketch_pool(
+            result = self.pool(
                 x,
                 edge_index,
                 self.pratio,
@@ -1316,7 +1352,7 @@ class CountSketchPooling(nn.Module):
             return result
 
         pool_start = time.perf_counter()
-        result = countsketch_pool(
+        result = self.pool(
             x,
             edge_index,
             self.pratio,
@@ -1558,11 +1594,11 @@ class DensePoolingStage(nn.Module):
         self.dmon = StableDMoNPooling([hidden, hidden], num_clusters) if model == "dmon" else None
 
     def forward(self, x, adj, mask):
-        if self.model in {"gaus", "unif"} and mask is not None:
+        if self.model in PROJECTION_POOLS and mask is not None:
             x, adj, pooled_mask = random_dense_pool(x, adj, self.pratio, self.model, mask)
             return x, adj, pooled_mask, x.new_zeros(())
 
-        if self.model in {"gaus", "unif", "count1", "count2", "count4"}:
+        if self.model in PROJECTION_POOLS or self.model in {"count1", "count2", "count4"}:
             x, adj = random_dense_pool(
                 x,
                 adj,
@@ -1626,10 +1662,8 @@ class DensePoolingStage(nn.Module):
 
 def random_dense_pool(x, adj, pratio, model, mask=None):
     """Apply a batched Gaussian, Uniform, or CountSketch pooling operator."""
-    if model == "gaus":
-        return gaussian_pool(x, adj, pratio, mask)
-    if model == "unif":
-        return uniform_pool(x, adj, pratio, mask)
+    if model in PROJECTION_POOLS:
+        return PROJECTION_POOLS[model](x, adj, pratio, mask)
 
     num_clusters = max(1, int(round(pratio * x.size(1))))
     q = {"count1": 1, "count2": 2, "count4": 4}[model]
@@ -1748,15 +1782,12 @@ class DensePool(nn.Module):
         super().__init__()
 
         dense_models = {
-            "diff", "mincut", "gaus", "unif",
+            "diff", "mincut", *PROJECTION_POOLS,
             "count1", "count2", "count4",
             "dmon", "hosc", "justb", "asym",
         }
         if model not in dense_models:
-            raise ValueError(
-                "model must be one of diff, mincut, gaus, unif, "
-                "count1, count2, count4, dmon, hosc, justb, or asym"
-            )
+            raise ValueError(f"model must be one of {sorted(dense_models)}")
 
         if model == "dmon":
             # Researcher-requested DMoN default: four clusters at each stage.
@@ -1768,8 +1799,12 @@ class DensePool(nn.Module):
         self.max_nodes = max_nodes
         self.mp_layer = mp_layer
         self.conv1 = make_message_passing_layer(mp_layer, input_dim, hidden, dense=True)
-        self.conv2 = make_message_passing_layer(mp_layer, hidden, hidden, dense=True)
-        self.conv3 = make_message_passing_layer(mp_layer, hidden, hidden, dense=True)
+        if mp_layer == "gcn" and (model in PROJECTION_POOLS or model in COUNT_MODELS):
+            self.conv2 = SignedDenseGCNConv(hidden, hidden)
+            self.conv3 = SignedDenseGCNConv(hidden, hidden)
+        else:
+            self.conv2 = make_message_passing_layer(mp_layer, hidden, hidden, dense=True)
+            self.conv3 = make_message_passing_layer(mp_layer, hidden, hidden, dense=True)
         self.pool1 = DensePoolingStage(
             hidden, num_clusters, model, pratio, mp_layer=mp_layer
         )

@@ -14,7 +14,7 @@ from torch_geometric.transforms import ToDense
 
 from dataset_loader import CSVMoleculeDataset, prepare_qm7b_graph, scalar_edge_weight
 from pooling_adapters import prepare_sep_dataset
-from pooling_models import CountSketchPooling, DensePool, sparse_pooling
+from pooling_models import COUNT_MODELS, PROJECTION_POOLS, CountSketchPooling, DensePool, sparse_pooling
 from utils import ExperimentProgress, ResultPersistenceError, get_logger, log_experiment_settings
 
 
@@ -278,8 +278,7 @@ def _run_experiment(
     is_dense = model_name in {
         "diff",
         "mincut",
-        "gaus",
-        "unif",
+        *PROJECTION_POOLS,
         "dmon",
         "hosc",
         "justb",
@@ -441,11 +440,12 @@ def _run_experiment(
                 mp_layer=mp_layer,
                 output_dim=target_dim if task_type == "regression" else None,
             ).to(device)
-        elif model_name in {"count1", "count2", "count4"}:
+        elif model_name in COUNT_MODELS:
             model = CountSketchPooling(
                 input_dim,
                 num_classes,
-                q=int(model_name.removeprefix("count")),
+                q=COUNT_MODELS[model_name],
+                v2=model_name.endswith("-v2"),
                 hidden=hidden,
                 pratio=pratio,
                 dropout=dropout,
@@ -883,11 +883,8 @@ if __name__ == "__main__":
             "hosc",
             "justb",
             "asym",
-            "gaus",
-            "unif",
-            "count1",
-            "count2",
-            "count4",
+            *PROJECTION_POOLS,
+            *COUNT_MODELS,
         ),
         default="topk",
         help="Pooling layer to use.",
@@ -962,7 +959,7 @@ if __name__ == "__main__":
         "--seeds",
         type=str,
         nargs="+",
-        default=[str(seed) for seed in range(42, 47)],
+        default=["0"],
         help="Random seeds to run for every fold.",
     )
     parser.add_argument(
